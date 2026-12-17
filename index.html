@@ -1,0 +1,434 @@
+// ===== PulseLink Demo Backend: Code.gs =====
+// Simple prototype. Not for real medical use.
+
+const ADMIN_EMAIL = 'divith70@gmail.com';
+const OTP_MINUTES = 10;
+const SESSION_HOURS = 12;
+const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'];
+
+// ---------- Entry points ----------
+
+function doGet() {
+  return json({ ok: true, message: 'PulseLink API is running' });
+}
+
+function doPost(e) {
+  try {
+    const body = JSON.parse(e.postData.contents || '{}');
+    const handlers = {
+      sendOtp: sendOtp,
+      verifyOtp: verifyOtp,
+      registerDonor: registerDonor,
+      setAvailability: setAvailability,
+      createRequest: createRequest,
+      findDonors: findDonors,
+      requestConnection: requestConnection,
+      donorRespond: donorRespond,
+      recipientConfirm: recipientConfirm,
+      listMyConnections: listMyConnections,
+      registerHospital: registerHospital,
+      adminListHospitals: adminListHospitals,
+      adminReviewHospital: adminReviewHospital
+    };
+    const action = body.action;
+    if (!handlers[action]) throw new Error('Unknown action');
+    return json(handlers[action](body));
+  } catch (err) {
+    return json({ ok: false, error: err.message });
+  }
+}
+
+// ---------- Setup (run once) ----------
+
+function setup() {
+  const tabs = {
+    Donors: ['donorId','email','name','phone','bloodGroup','dateOfBirth','weight','lastDonationDate','city','pincode','available','eligibility','verification','createdAt'],
+    Requests: ['requestId','recipientEmail','patientName','bloodGroup','units','hospitalName','hospitalLocation','city','pincode','requiredDate','attenderPhone','status','createdAt'],
+    Connections: ['connectionId','requestId','donorId','donorEmail','recipientEmail','recipientAccepted','donorAccepted','status','createdAt'],
+    Hospitals: ['hospitalId','email','name','licenseNumber','officialEmail','coordinatorPhone','status','reviewedBy','reviewedAt','createdAt'],
+    Otps: ['email','codeHash','expiresAt','used'],
+    Sessions: ['token','email','role','expiresAt']
+  };
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  Object.keys(tabs).forEach(name => {
+    let sh = ss.getSheetByName(name);
+    if (!sh) sh = ss.insertSheet(name);
+    if (sh.getLastRow() === 0) sh.appendRow(tabs[name]);
+  });
+  Logger.log('Setup complete');
+}
+
+// ---------- Helpers ----------
+
+function json(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function sheet(name) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  if (!sh) throw new Error('Missing sheet: ' + name + '. Run setup() first.');
+  return sh;
+}
+
+function rows(name) {
+  const values = sheet(name).getDataRange().getValues();
+  const headers = values.shift();
+  return values.map((r, i) => {
+    const o = { _row: i + 2 };
+    headers.forEach((h, j) => o[h] = r[j]);
+    return o;
+  });
+}
+
+function append(name, obj) {
+  const sh = sheet(name);
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  sh.appendRow(headers.map(h => obj[h] === undefined ? '' : obj[h]));
+}
+
+function update(name, rowNum, obj) {
+  const sh = sheet(name);
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  Object.keys(obj).forEach(k => {
+    const col = headers.indexOf(k);
+    if (col >= 0) sh.getRange(rowNum, col + 1).setValue(obj[k]);
+  });
+}
+
+function hash(text) {
+  return Utilities.base64Encode(
+    Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text)
+  );
+}
+
+function newId(prefix) {
+  return prefix + '-' + Utilities.getUuid().slice(0, 8).toUpperCase();
+}
+
+function clean(s) {
+  return String(s === undefined || s === null ? '' : s).trim();
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function requireSession(token, role) {
+  if (!token) throw new Error('Please log in first');
+  const s = rows('Sessions').find(r =>
+    r.token === token && new Date(r.expiresAt) > new Date()
+  );
+  if (!s) throw new Error('Your session expired. Please log in again.');
+  if (role && s.role !== role) throw new Error('You are not allowed to do this');
+  return s;
+}
+
+// ---------- Login with email code ----------
+
+function sendOtp(b) {
+  const email = clean(b.email).toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(email)) throw new Error('Enter a valid email address');
+
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  append('Otps', {
+    email: email,
+    codeHash: hash(email + ':' + code),
+    expiresAt: new Date(Date.now() + OTP_MINUTES * 60000).toISOString(),
+    used: false
+  });
+
+  MailApp.sendEmail(email, 'Your PulseLink code',
+    'Your PulseLink verification code is: ' + code +
+    '\n\nIt expires in ' + OTP_MINUTES + ' minutes. If you did not request it, ignore this email.');
+
+  return { ok: true, message: 'Code sent to your email' };
+}
+
+function verifyOtp(b) {
+  const email = clean(b.email).toLowerCase();
+  const code = clean(b.code);
+  if (!['donor', 'recipient', 'hospital'].includes(b.role)) throw new Error('Choose a role');
+
+  const valid = rows('Otps').filter(o =>
+    o.email === email && o.used !== true && new Date(o.expiresAt) > new Date()
+  );
+  const latest = valid[valid.length - 1];
+  if (!latest || latest.codeHash !== hash(email + ':' + code)) {
+    throw new Error('Wrong or expired code');
+  }
+  update('Otps', latest._row, { used: true });
+
+  const role = email === ADMIN_EMAIL ? 'admin' : b.role;
+  const token = Utilities.getUuid();
+  append('Sessions', {
+    token: token,
+    email: email,
+    role: role,
+    expiresAt: new Date(Date.now() + SESSION_HOURS * 3600000).toISOString()
+  });
+  return { ok: true, token: token, role: role, email: email };
+}
+
+// ---------- Donors ----------
+
+function registerDonor(b) {
+  const s = requireSession(b.token, 'donor');
+  const name = clean(b.name);
+  const phone = clean(b.phone);
+  const pincode = clean(b.pincode);
+  const city = clean(b.city);
+
+  if (!name) throw new Error('Name is required');
+  if (!BLOOD_GROUPS.includes(b.bloodGroup)) throw new Error('Choose a valid blood group');
+  if (!/^[6-9]\d{9}$/.test(phone)) throw new Error('Enter a valid 10-digit mobile number');
+  if (!/^\d{6}$/.test(pincode)) throw new Error('Pincode must be 6 digits');
+  if (!city) throw new Error('City is required');
+  const weight = Number(b.weight);
+  if (!weight || weight < 45) throw new Error('Weight must be at least 45 kg');
+
+  if (rows('Donors').some(d => d.email === s.email)) {
+    throw new Error('This account is already registered as a donor');
+  }
+
+  const donorId = newId('D');
+  append('Donors', {
+    donorId: donorId,
+    email: s.email,
+    name: name,
+    phone: phone,
+    bloodGroup: b.bloodGroup,
+    dateOfBirth: clean(b.dateOfBirth),
+    weight: weight,
+    lastDonationDate: clean(b.lastDonationDate),
+    city: city,
+    pincode: pincode,
+    available: true,
+    eligibility: 'Pending medical review',
+    verification: 'Self-reported',
+    createdAt: nowIso()
+  });
+  return { ok: true, donorId: donorId, message: 'Registered. Medical eligibility is confirmed by a doctor, not by this app.' };
+}
+
+function setAvailability(b) {
+  const s = requireSession(b.token, 'donor');
+  const donor = rows('Donors').find(d => d.email === s.email);
+  if (!donor) throw new Error('Donor profile not found');
+  update('Donors', donor._row, { available: b.available === true });
+  return { ok: true, available: b.available === true };
+}
+
+// ---------- Recipients and blood requests ----------
+
+function createRequest(b) {
+  const s = requireSession(b.token, 'recipient');
+  if (!BLOOD_GROUPS.includes(b.bloodGroup)) throw new Error('Choose a valid blood group');
+  const units = Number(b.units);
+  if (!units || units < 1 || units > 20) throw new Error('Units must be between 1 and 20');
+  if (!clean(b.patientName)) throw new Error('Patient name is required');
+  if (!/^[6-9]\d{9}$/.test(clean(b.attenderPhone))) throw new Error('Enter a valid 10-digit attender mobile number');
+  if (!/^\d{6}$/.test(clean(b.pincode))) throw new Error('Pincode must be 6 digits');
+
+  const requestId = newId('REQ');
+  append('Requests', {
+    requestId: requestId,
+    recipientEmail: s.email,
+    patientName: clean(b.patientName),
+    bloodGroup: b.bloodGroup,
+    units: units,
+    hospitalName: clean(b.hospitalName),
+    hospitalLocation: clean(b.hospitalLocation),
+    city: clean(b.city),
+    pincode: clean(b.pincode),
+    requiredDate: clean(b.requiredDate),
+    attenderPhone: clean(b.attenderPhone),
+    status: 'Open',
+    createdAt: nowIso()
+  });
+  return { ok: true, requestId: requestId };
+}
+
+function findDonors(b) {
+  const s = requireSession(b.token, 'recipient');
+  const req = rows('Requests').find(r => r.requestId === b.requestId && r.recipientEmail === s.email);
+  if (!req) throw new Error('Request not found');
+
+  const alreadyConnected = rows('Connections')
+    .filter(c => c.requestId === req.requestId)
+    .map(c => c.donorId);
+
+  // Privacy: return only anonymized info. No name, phone or full pincode.
+  const matches = rows('Donors')
+    .filter(d => d.available === true && d.bloodGroup === req.bloodGroup)
+    .filter(d => !alreadyConnected.includes(d.donorId))
+    .map(d => {
+      const samePincode = String(d.pincode) === String(req.pincode);
+      const sameCity = String(d.city).toLowerCase() === String(req.city).toLowerCase();
+      return {
+        donorId: d.donorId,
+        bloodGroup: d.bloodGroup,
+        area: String(d.pincode).slice(0, 3) + 'xxx',
+        proximity: samePincode ? 'Same pincode' : (sameCity ? 'Same city' : 'Other area'),
+        verification: d.verification,
+        eligibility: d.eligibility
+      };
+    })
+    .filter(m => m.proximity !== 'Other area');
+
+  return { ok: true, donors: matches, note: 'Demo matching by blood group and city/pincode. Medical eligibility is not confirmed.' };
+}
+
+// ---------- Connections (two-way consent) ----------
+
+function requestConnection(b) {
+  const s = requireSession(b.token, 'recipient');
+  const req = rows('Requests').find(r => r.requestId === b.requestId && r.recipientEmail === s.email);
+  if (!req) throw new Error('Request not found');
+
+  const donor = rows('Donors').find(d => d.donorId === b.donorId && d.available === true);
+  if (!donor) throw new Error('Donor not available');
+  if (donor.bloodGroup !== req.bloodGroup) throw new Error('Blood group does not match');
+
+  const exists = rows('Connections').find(c =>
+    c.requestId === req.requestId && c.donorId === donor.donorId &&
+    ['Pending', 'Awaiting recipient', 'Accepted'].includes(c.status)
+  );
+  if (exists) throw new Error('A connection is already open with this donor');
+
+  const connectionId = newId('CON');
+  append('Connections', {
+    connectionId: connectionId,
+    requestId: req.requestId,
+    donorId: donor.donorId,
+    donorEmail: donor.email,
+    recipientEmail: s.email,
+    recipientAccepted: true,   // recipient started the request
+    donorAccepted: false,
+    status: 'Pending',
+    createdAt: nowIso()
+  });
+  return { ok: true, connectionId: connectionId };
+}
+
+function donorRespond(b) {
+  const s = requireSession(b.token, 'donor');
+  const conn = rows('Connections').find(c => c.connectionId === b.connectionId && c.donorEmail === s.email);
+  if (!conn) throw new Error('Connection not found');
+  if (conn.status !== 'Pending') throw new Error('This connection is already ' + conn.status);
+
+  const accept = b.accept === true;
+  update('Connections', conn._row, {
+    donorAccepted: accept,
+    status: accept ? 'Awaiting recipient' : 'Rejected'
+  });
+  return { ok: true, status: accept ? 'Awaiting recipient' : 'Rejected' };
+}
+
+function recipientConfirm(b) {
+  const s = requireSession(b.token, 'recipient');
+  const conn = rows('Connections').find(c => c.connectionId === b.connectionId && c.recipientEmail === s.email);
+  if (!conn) throw new Error('Connection not found');
+  if (conn.status !== 'Awaiting recipient') throw new Error('Connection is not waiting for your confirmation');
+
+  const accept = b.accept === true;
+  const status = accept ? 'Accepted' : 'Rejected';
+  update('Connections', conn._row, { recipientAccepted: accept, status: status });
+  return { ok: true, status: status };
+}
+
+// Contact details are shared ONLY when status is 'Accepted'
+function listMyConnections(b) {
+  const s = requireSession(b.token);
+  const requests = rows('Requests');
+  const donors = rows('Donors');
+
+  const mine = rows('Connections').filter(c => {
+    if (s.role === 'recipient') return c.recipientEmail === s.email;
+    if (s.role === 'donor') return c.donorEmail === s.email;
+    return false;
+  });
+
+  const result = mine.map(c => {
+    const req = requests.find(r => r.requestId === c.requestId) || {};
+    const donor = donors.find(d => d.donorId === c.donorId) || {};
+    const accepted = c.status === 'Accepted';
+
+    const item = {
+      connectionId: c.connectionId,
+      status: c.status,
+      bloodGroup: req.bloodGroup,
+      units: req.units
+    };
+
+    if (s.role === 'recipient') {
+      item.donor = { donorId: donor.donorId, area: String(donor.pincode || '').slice(0, 3) + 'xxx' };
+      if (accepted) {
+        item.donor.name = donor.name;
+        item.donor.phone = donor.phone;
+      }
+    } else {
+      item.request = { requestId: req.requestId, city: req.city };
+      if (accepted) {
+        item.request.patientName = req.patientName;
+        item.request.hospitalName = req.hospitalName;
+        item.request.attenderPhone = req.attenderPhone;
+      }
+    }
+    return item;
+  });
+
+  return { ok: true, connections: result };
+}
+
+// ---------- Hospitals ----------
+
+function registerHospital(b) {
+  const s = requireSession(b.token, 'hospital');
+  const name = clean(b.name);
+  const licenseNumber = clean(b.licenseNumber);
+  const officialEmail = clean(b.officialEmail).toLowerCase();
+  const coordinatorPhone = clean(b.coordinatorPhone);
+
+  if (!name) throw new Error('Hospital name is required');
+  if (!licenseNumber) throw new Error('License number is required');
+  if (!/^\S+@\S+\.\S+$/.test(officialEmail)) throw new Error('Enter a valid official email');
+  if (!/^[6-9]\d{9}$/.test(coordinatorPhone)) throw new Error('Enter a valid 10-digit coordinator mobile');
+  if (rows('Hospitals').some(h => h.email === s.email)) throw new Error('Hospital already submitted');
+
+  const hospitalId = newId('HOS');
+  append('Hospitals', {
+    hospitalId: hospitalId,
+    email: s.email,
+    name: name,
+    licenseNumber: licenseNumber,
+    officialEmail: officialEmail,
+    coordinatorPhone: coordinatorPhone,
+    status: 'Pending',
+    reviewedBy: '',
+    reviewedAt: '',
+    createdAt: nowIso()
+  });
+  return { ok: true, hospitalId: hospitalId, status: 'Pending' };
+}
+
+function adminListHospitals(b) {
+  requireSession(b.token, 'admin');
+  return { ok: true, hospitals: rows('Hospitals').map(h => ({
+    hospitalId: h.hospitalId, name: h.name, licenseNumber: h.licenseNumber,
+    officialEmail: h.officialEmail, status: h.status, reviewedBy: h.reviewedBy, reviewedAt: h.reviewedAt
+  })) };
+}
+
+function adminReviewHospital(b) {
+  const s = requireSession(b.token, 'admin');
+  const h = rows('Hospitals').find(x => x.hospitalId === b.hospitalId);
+  if (!h) throw new Error('Hospital not found');
+  if (!['Verified', 'Rejected'].includes(b.decision)) throw new Error('Decision must be Verified or Rejected');
+  update('Hospitals', h._row, {
+    status: b.decision,
+    reviewedBy: s.email,
+    reviewedAt: nowIso()
+  });
+  return { ok: true, status: b.decision };
+}
